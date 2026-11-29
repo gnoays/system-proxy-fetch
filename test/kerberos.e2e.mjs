@@ -1,7 +1,3 @@
-// Negotiate against a real KDC, through both clients: a proxy that answers CONNECT with
-// `407 Negotiate` and accepts the token by its keytab, as `kerberos.initializeServer` does.
-// Needs the realm `test/kdc/start-kdc.sh` starts, its environment sourced (which sets
-// SYSTEM_PROXY_FETCH_KDC=1), and the `kerberos` package; skipped otherwise.
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,7 +13,6 @@ const KERBEROS = 'kerberos';
 const skip = process.env.SYSTEM_PROXY_FETCH_KDC === '1' ? false : 'no KDC: run test/kdc/start-kdc.sh and source its env';
 const kerberos = skip ? null : await import(KERBEROS).then((loaded) => loaded.default ?? loaded);
 
-// The mechanism a Negotiate token names, by the OID near its start.
 const SPNEGO = Buffer.from('06062b0601050502', 'hex');
 const KRB5 = Buffer.from('06092a864886f712010202', 'hex');
 const mechanismOf = (token) => {
@@ -74,7 +69,6 @@ after(() => {
   proxy?.close();
 });
 
-// In place of the OS settings: every request goes to the proxy.
 const routes = () => ({ resolve: async () => ({ steps: [proxyUrl], generation: 0 }), error: null, close() {} });
 
 async function viaAgent(proxyAuth, path) {

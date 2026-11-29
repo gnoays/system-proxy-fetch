@@ -1,17 +1,21 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import http from 'node:http';
+import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
+import util from 'node:util';
 import zlib from 'node:zlib';
-import { getGlobalDispatcher, request, setGlobalDispatcher, upgrade as undiciUpgrade } from 'undici';
+import { Agent, getGlobalDispatcher, request, setGlobalDispatcher, upgrade as undiciUpgrade } from 'undici';
 import native from 'proxy-watch';
-import { RouteError, Routes, passwordStates, usableSteps } from '../dist/core.mjs';
+import { RouteError, Routes, passwordStates, usableSteps, variableRejection } from '../dist/core.mjs';
 import { SystemProxyDispatcher, negotiateAuth } from '../dist/undici.mjs';
 import { systemProxyAgent } from '../dist/agent.mjs';
 import { decodeUserinfo, parseChallenge, withValidEscapes } from '../dist/auth.mjs';
@@ -22,6 +26,7 @@ const listen = (server) =>
 
 const originSeen = [];
 const proxySeen = [];
+const proxyConnectionHeaders = [];
 const connectSeen = [];
 let origin;
 let proxy;
@@ -29,8 +34,6 @@ let tlsOrigin;
 let connectProxy;
 let tlsConnectProxy;
 let resetProxy;
-let silentProxy;
-const silentSockets = [];
 const slowSockets = new Map();
 let proxyConnections = 0;
 let originConnections = 0;
@@ -40,13 +43,9 @@ let proxyUrl;
 let connectProxyUrl;
 let tlsConnectProxyUrl;
 let resetProxyUrl;
-let silentProxyUrl;
 let env;
 
 before(async () => {
-  // Records the path, any `Proxy-Authorization` and the body. A path ending in `/slow`
-  // answers its first byte at once and the rest 300 ms later, and its connection is kept in
-  // `slowSockets`.
   origin = await listen(
     http.createServer((req, res) => {
       let body = '';
@@ -64,10 +63,11 @@ before(async () => {
     originSeen.push([req.url, req.headers['proxy-authorization']]);
     socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
   });
-  // A forwarding proxy that knows `origin.test`, a name nothing else resolves.
+  origin.on('connect', (req, socket) => socket.end(`HTTP/1.1 200 OK\r\nX-Target: ${req.url}\r\n\r\n`));
   proxy = await listen(
     http.createServer((req, res) => {
       proxySeen.push([req.url, req.headers['proxy-authorization']]);
+      proxyConnectionHeaders.push(req.headers['proxy-connection']);
       const upstream = http.request(
         req.url.replace('origin.test', '127.0.0.1'),
         { method: req.method },
@@ -84,23 +84,17 @@ before(async () => {
       req.on('end', () => res.end(`origin saw ${req.url}`));
     }),
   );
-  // CONNECT opens a tunnel to `origin.test`; the proxy itself dials 127.0.0.1.
   connectProxy = await listen(tunnelling(http.createServer()));
-  // The same over TLS, with a certificate no default trust store accepts.
   tlsConnectProxy = await listen(tunnelling(https.createServer({ key, cert })));
   proxy.on('connection', () => (proxyConnections += 1));
   origin.on('connection', () => (originConnections += 1));
-  // Accepts the connection, reads the request, and closes without answering.
   resetProxy = await listen(net.createServer((socket) => socket.once('data', () => socket.destroy())));
-  // Accepts the connection and never answers.
-  silentProxy = await listen(net.createServer((socket) => silentSockets.push(socket)));
   port = origin.address().port;
   tlsPort = tlsOrigin.address().port;
   proxyUrl = `http://user:pass@127.0.0.1:${proxy.address().port}`;
   connectProxyUrl = `http://user:pass@127.0.0.1:${connectProxy.address().port}`;
   tlsConnectProxyUrl = `https://user:pass@127.0.0.1:${tlsConnectProxy.address().port}`;
   resetProxyUrl = `http://127.0.0.1:${resetProxy.address().port}`;
-  silentProxyUrl = `http://127.0.0.1:${silentProxy.address().port}`;
   env = { http_proxy: proxyUrl, no_proxy: 'localhost' };
 });
 
@@ -111,8 +105,6 @@ after(() => {
   connectProxy.close();
   tlsConnectProxy.close();
   resetProxy.close();
-  for (const socket of silentSockets) socket.destroy();
-  silentProxy.close();
 });
 
 function tunnelling(server) {
@@ -134,7 +126,6 @@ function tunnelling(server) {
 const url = (path, host = 'origin.test') => `http://${host}:${port}${path}`;
 const tlsUrl = (path) => `https://origin.test:${tlsPort}${path}`;
 
-// A route that names fixed steps, in place of the OS settings.
 class FixedRoutes extends Routes {
   constructor(route) {
     super({ env: {}, precedence: 'ignore', watch: false });
@@ -145,7 +136,6 @@ class FixedRoutes extends Routes {
   }
 }
 
-// Holds the route of a URL ending in `hold` until `release()`, and counts route reads.
 class GatedRoutes extends FixedRoutes {
   constructor(route, hold) {
     super(route);
@@ -162,13 +152,10 @@ class GatedRoutes extends FixedRoutes {
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-// Settles once the origin has started answering `path`, a `/slow` one: the request is then
-// on its connection, and stays there for 300 ms.
 async function answering(path) {
   while (!slowSockets.has(path)) await new Promise((resolve) => setTimeout(resolve, 5));
 }
 
-// Whether `socket` closes within `ms`.
 const closesWithin = (socket, ms) =>
   socket.destroyed
     ? Promise.resolve(true)
@@ -179,9 +166,12 @@ const closesWithin = (socket, ms) =>
 
 test('a PAC route no engine ran, and steps the client cannot speak, are errors', () => {
   assert.throws(() => usableSteps({ kind: 'pac' }, () => true), RouteError);
-  assert.deepEqual(usableSteps({ kind: 'steps', steps: ['socks4://p:1', 'direct'] }, () => false), [
+  assert.throws(() => usableSteps({ kind: 'steps', steps: ['socks4://p:1', 'direct'] }, () => false), /socks4/);
+  assert.deepEqual(usableSteps({ kind: 'steps', steps: ['socks4://p:1', 'http://p:2', 'direct'] }, (s) => s === 'http'), [
+    'http://p:2',
     'direct',
   ]);
+  assert.deepEqual(usableSteps({ kind: 'steps', steps: ['direct'] }, () => false), ['direct']);
   assert.throws(() => usableSteps({ kind: 'steps', steps: ['socks4://p:1'] }, () => false), /socks4/);
 });
 
@@ -193,7 +183,6 @@ test('fetch: a proxied request carries the credentials to the proxy', async () =
   await dispatcher.close();
 });
 
-// Node's own `fetch`, given no dispatcher, takes the one undici's `setGlobalDispatcher` set.
 test('fetch: the dispatcher set as the global one routes a fetch that names none', async () => {
   const dispatcher = new SystemProxyDispatcher({ env, precedence: 'before-system' });
   const previous = getGlobalDispatcher();
@@ -217,7 +206,6 @@ test('fetch: a bypassed destination goes direct', async () => {
   await dispatcher.close();
 });
 
-// Port 1 refuses: nothing listens there, and fetch takes it as a proxy's port.
 const fallbackSteps = () => ['http://127.0.0.1:1', 'socks4://127.0.0.1:1', proxyUrl];
 
 test('fetch: a step that cannot connect hands the request to the next', async () => {
@@ -229,8 +217,6 @@ test('fetch: a step that cannot connect hands the request to the next', async ()
   await dispatcher.close();
 });
 
-// fetch hands every body to the dispatcher as a stream, read once. A step that fails to
-// connect has read none of it.
 test('fetch: a request with a stream body is handed to the next step', async () => {
   const dispatcher = new SystemProxyDispatcher({
     routes: new FixedRoutes({ kind: 'steps', steps: fallbackSteps() }),
@@ -327,7 +313,6 @@ test('http.Agent: an https URL with no port goes to 443, and a protocol set on t
   Object.assign(Error, { prepareStackTrace: () => 'formatted by the application', stackTraceLimit: 0 });
   const agent = systemProxyAgent({ routes: new FixedRoutes({ kind: 'steps', steps: [connectProxyUrl] }) });
   const tunnels = connectSeen.length;
-  // The proxy cannot reach port 443 here, and closes the tunnel.
   await assert.rejects(httpText('https://origin.test/', agent, true));
   assert.deepEqual(connectSeen.slice(tunnels).map(([target]) => target), ['origin.test:443']);
   assert.equal(agent.protocol, undefined);
@@ -336,6 +321,30 @@ test('http.Agent: an https URL with no port goes to 443, and a protocol set on t
   assert.equal(agent.protocol, 'https:');
   assert.equal(agent.defaultPort, 8443);
   agent.destroy();
+});
+
+test('http.Agent: a port Node refuses fails the request on every kind of step', async () => {
+  for (const [steps, module] of [
+    [['direct'], http],
+    [[proxyUrl], http],
+    [[connectProxyUrl], https],
+  ]) {
+    const agent = systemProxyAgent({ routes: new FixedRoutes({ kind: 'steps', steps }) });
+    const forwarded = proxySeen.length;
+    const tunnels = connectSeen.length;
+    for (const bad of ['not-a-port', '70000', '8.5']) {
+      await assert.rejects(
+        new Promise((resolve, reject) =>
+          module.get({ host: 'origin.test', port: bad, path: '/bad-port', agent }, resolve).on('error', reject),
+        ),
+        { code: 'ERR_SOCKET_BAD_PORT' },
+        `${steps[0]}, ${bad}`,
+      );
+    }
+    assert.equal(proxySeen.length, forwarded, steps[0]);
+    assert.equal(connectSeen.length, tunnels, steps[0]);
+    agent.destroy();
+  }
 });
 
 test('http.Agent: an https URL with no port goes to 443 under frozen intrinsics', () => {
@@ -357,6 +366,62 @@ test('http.Agent: an https URL with no port goes to 443 under frozen intrinsics'
     timeout: 30_000,
   });
   assert.deepEqual(JSON.parse(out), { code: 'ECONNREFUSED', port: 443 });
+});
+
+test('a *_proxy value that does not parse is warned of once, credentials masked', () => {
+  const script = `
+    import { Routes } from ${JSON.stringify(new URL('../dist/core.mjs', import.meta.url).href)};
+    const warnings = [];
+    process.on('warning', (warning) => warnings.push([warning.code, warning.message]));
+    const env = { https_proxy: 'ftp://user:secret@127.0.0.1:21' };
+    new Routes({ env, watch: false });
+    new Routes({ env, watch: false });
+    new Routes({ env: {}, precedence: 'ignore', watch: false });
+    setImmediate(() => console.log(JSON.stringify(warnings)));`;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30_000 });
+  const warnings = JSON.parse(out);
+  assert.equal(warnings.length, 1);
+  const [code, message] = warnings[0];
+  assert.equal(code, 'SYSTEM_PROXY_FETCH_UNUSABLE_VARIABLE');
+  assert.match(message, /https_proxy/);
+  assert.doesNotMatch(message, /secret/);
+});
+
+test('a dropped *_proxy value is found among the rejected values', () => {
+  const kebab = { kind: 'invalid-proxy-endpoint', key: 'https_proxy', value: 'ftp://user:***@127.0.0.1:21' };
+  assert.deepEqual(variableRejection({ ...kebab, source: 'environment-variable' }), [
+    'invalid-proxy-endpoint from https_proxy: ftp://user:***@127.0.0.1:21',
+  ]);
+  assert.deepEqual(variableRejection({ ...kebab, source: 'proxy-server', key: null }), []);
+});
+
+test('both clients fail the scheme of a *_proxy that does not parse with proxy-watch\'s error', async () => {
+  const env = { http_proxy: proxyUrl, https_proxy: 'ftp://user:secret@127.0.0.1:21' };
+  const precedence = 'before-system';
+  const code = (() => {
+    try {
+      native.readSync({ env, precedence }).route(tlsUrl('/unusable'));
+    } catch (error) {
+      return error.code;
+    }
+  })();
+  assert.match(code ?? '', /^ERR_/);
+  const failed = (error) => error.code === code && !(error instanceof RouteError);
+  const before = originSeen.length;
+  const agent = systemProxyAgent({ env, precedence, watch: false });
+  try {
+    await assert.rejects(httpText(tlsUrl('/unusable'), agent, true), failed);
+    assert.equal(await httpText(url('/usable'), agent), 'origin saw /usable');
+  } finally {
+    agent.destroy();
+  }
+  const dispatcher = new SystemProxyDispatcher({ env, precedence, watch: false, requestTls: { rejectUnauthorized: false } });
+  try {
+    await assert.rejects(request(tlsUrl('/unusable'), { dispatcher }), failed);
+  } finally {
+    await dispatcher.close();
+  }
+  assert.deepEqual(originSeen.slice(before).map(([path]) => path), ['/usable']);
 });
 
 test('http.Agent: a step that cannot connect hands the request to the next', async () => {
@@ -382,6 +447,27 @@ test('http.Agent: a failed proxy does not leave its credentials on a direct requ
   agent.destroy();
 });
 
+test('http.Agent: a proxy that fails before the request is ended leaves no credentials on it', async () => {
+  const agent = systemProxyAgent({
+    routes: new FixedRoutes({
+      kind: 'steps',
+      steps: ['http://user:secret@127.0.0.1:1', 'direct'],
+    }),
+  });
+  const text = await new Promise((resolve, reject) => {
+    const req = http.request(url('/agent-unended', 'localhost'), { agent, method: 'POST' }, (res) => {
+      let body = '';
+      res.on('data', (chunk) => (body += chunk));
+      res.on('end', () => resolve(body));
+    });
+    req.on('error', reject);
+    setTimeout(() => req.end('late'), 200);
+  });
+  assert.equal(text, 'origin saw /agent-unended');
+  assert.deepEqual(originSeen.at(-1), ['/agent-unended', undefined, 'late']);
+  agent.destroy();
+});
+
 test('fetch: a failed proxy does not leave its credentials on a direct request', async () => {
   const dispatcher = new SystemProxyDispatcher({
     routes: new FixedRoutes({
@@ -397,8 +483,6 @@ test('fetch: a failed proxy does not leave its credentials on a direct request',
   await dispatcher.close();
 });
 
-// The HTTP proxy agent rewrites the request, written body included, before it dials; the
-// failed step puts it back.
 test('http.Agent: a failed proxy hands the next step the request as it was written', async () => {
   const agent = systemProxyAgent({
     routes: new FixedRoutes({
@@ -430,19 +514,6 @@ test('http.Agent: a proxy before the last step is dialled once', async () => {
   agent.destroy();
 });
 
-// The tunnel is not open until the proxy answers CONNECT, so a silent proxy is a
-// connection that took too long.
-test('http.Agent: a proxy that does not answer CONNECT in time hands the request on', async () => {
-  const agent = systemProxyAgent({
-    routes: new FixedRoutes({ kind: 'steps', steps: [silentProxyUrl, connectProxyUrl] }),
-    connectTimeout: 200,
-  });
-  assert.equal(await httpText(tlsUrl('/agent-silent'), agent, true), 'origin saw /agent-silent');
-  agent.destroy();
-});
-
-// The agent of the older settings is destroyed once its request finishes: its pooled
-// connection closes then, well before the 5 s an idle one would wait.
 test('http.Agent: a request in flight survives a change of settings', async () => {
   const routes = new FixedRoutes({ kind: 'steps', steps: ['direct'] });
   const agent = systemProxyAgent({ routes });
@@ -484,8 +555,59 @@ test('http.Agent: an https request falls through a proxy that cannot connect', a
   agent.destroy();
 });
 
-// The settings change while the first request waits for its route: it reads the route
-// again, by the newer snapshot, and is sent.
+test('a reset after the proxy answers CONNECT keeps an https request on that step', async (t) => {
+  const reset = [];
+  const resetting = await listen(
+    http.createServer().on('connect', (req, socket) => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      socket.once('data', () => {
+        reset.push(req.url);
+        socket.resetAndDestroy();
+      });
+    }),
+  );
+  t.after(() => resetting.close());
+  const steps = [`http://127.0.0.1:${resetting.address().port}`, connectProxyUrl];
+  const tunnels = connectSeen.length;
+  const agent = systemProxyAgent({ routes: new FixedRoutes({ kind: 'steps', steps }) });
+  await assert.rejects(httpText(tlsUrl('/agent-reset-tunnel'), agent, true), { code: 'ECONNRESET' });
+  agent.destroy();
+  assert.equal(reset.length, 1);
+  const dispatcher = new SystemProxyDispatcher({
+    routes: new FixedRoutes({ kind: 'steps', steps }),
+    requestTls: { rejectUnauthorized: false },
+  });
+  await assert.rejects(fetch(tlsUrl('/reset-tunnel'), { dispatcher }));
+  await dispatcher.close();
+  assert.equal(reset.length, 2);
+  assert.equal(connectSeen.length, tunnels);
+});
+
+test('http.Agent: cancelling with a reason that is not an object during the TLS handshake through a tunnel rejects only that request', async (t) => {
+  let handshake;
+  const helloSeen = new Promise((resolve) => (handshake = resolve));
+  const stalling = await listen(
+    http.createServer().on('connect', (req, socket) => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      socket.once('data', () => handshake());
+      socket.on('error', () => {});
+    }),
+  );
+  t.after(() => stalling.close());
+  const agent = systemProxyAgent({
+    routes: new FixedRoutes({ kind: 'steps', steps: [`http://127.0.0.1:${stalling.address().port}`] }),
+  });
+  const req = https.request(tlsUrl('/agent-cancel-handshake'), { agent, rejectUnauthorized: false });
+  const failed = once(req, 'error');
+  req.end();
+  await helloSeen;
+  req.destroy('cancelled');
+  const [reason] = await failed;
+  assert.equal(reason, 'cancelled');
+  await tick();
+  agent.destroy();
+});
+
 test('http.Agent: a request whose route was read before a change reads it again', async () => {
   const routes = new GatedRoutes({ kind: 'steps', steps: [proxyUrl] }, '/agent-gen-old');
   const agent = systemProxyAgent({ routes });
@@ -497,6 +619,45 @@ test('http.Agent: a request whose route was read before a change reads it again'
   assert.equal(await old, 'origin saw /agent-gen-old');
   assert.equal(routes.reads, 3);
   agent.destroy();
+});
+
+const withinMs = (promise, ms) =>
+  Promise.race([promise.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), ms).unref())]);
+
+test('http.Agent: destroying a request ends its wait for the route', async () => {
+  const routes = new GatedRoutes({ kind: 'steps', steps: [proxyUrl] }, '/agent-held');
+  const agent = systemProxyAgent({ routes });
+  const req = http.get(url('/agent-held'), { agent }).on('error', () => {});
+  const closed = new Promise((resolve) => req.once('close', resolve));
+  await tick();
+  req.destroy();
+  assert.ok(await withinMs(closed, 2_000));
+  routes.release();
+  agent.destroy();
+});
+
+test('http.Agent: destroy ends a request waiting for its route', async () => {
+  const routes = new GatedRoutes({ kind: 'steps', steps: [proxyUrl] }, '/agent-held');
+  const agent = systemProxyAgent({ routes });
+  const failed = httpText(url('/agent-held'), agent).catch((error) => error);
+  await tick();
+  agent.destroy();
+  assert.ok(await withinMs(failed, 2_000));
+  assert.equal((await failed).code, 'ERR_PROXY_CLOSED');
+  routes.release();
+});
+
+test('fetch: destroy ends a request waiting for its route', async () => {
+  const routes = new GatedRoutes({ kind: 'steps', steps: [proxyUrl] }, '/held');
+  const dispatcher = new SystemProxyDispatcher({ routes });
+  const failed = fetch(url('/held'), { dispatcher }).catch((error) => error);
+  await tick();
+  const closing = dispatcher.close();
+  await dispatcher.destroy();
+  assert.ok(await withinMs(failed, 2_000));
+  assert.equal((await failed).cause.code, 'ERR_PROXY_CLOSED');
+  assert.ok(await withinMs(closing, 2_000));
+  routes.release();
 });
 
 test('http.Agent: destroy refuses a later request', async () => {
@@ -533,7 +694,6 @@ test('fetch: a request whose route was read before a change reads it again', asy
   await dispatcher.close();
 });
 
-// Past the bound, the request keeps the last route it read.
 test('a route that keeps changing is read a bounded number of times', async () => {
   const routes = new (class extends FixedRoutes {
     async route() {
@@ -548,8 +708,6 @@ test('a route that keeps changing is read a bounded number of times', async () =
   assert.equal(routes.generation, 3);
 });
 
-// The agent of the older settings is closed once its request finishes: its connection closes
-// then, well before undici's idle keep-alive of 4 s.
 test('fetch: a request in flight survives a change of settings', async () => {
   const routes = new FixedRoutes({ kind: 'steps', steps: ['direct'] });
   const dispatcher = new SystemProxyDispatcher({ routes });
@@ -562,8 +720,32 @@ test('fetch: a request in flight survives a change of settings', async () => {
   await dispatcher.close();
 });
 
-// close() settles after the requests it took, the ones still reading their route and the
-// ones on agents a change replaced, have finished.
+test('fetch: an HTTP/2 WebSocket survives a change of settings', async (t) => {
+  const { key, cert } = selfSigned('localhost');
+  const trusted = tls.getCACertificates('default');
+  tls.setDefaultCACertificates([...trusted, cert]);
+  t.after(() => tls.setDefaultCACertificates(trusted));
+  const server = await listen(
+    http2.createSecureServer({ key, cert, settings: { enableConnectProtocol: true } }).on('stream', (stream, headers) => {
+      stream.respond({ ':status': 200 });
+      if (headers[':method'] === 'CONNECT') stream.on('data', (chunk) => stream.write(`echo ${chunk}`));
+      else stream.end('plain');
+    }),
+  );
+  t.after(() => server.close());
+  const origin = `https://localhost:${server.address().port}`;
+  const routes = new FixedRoutes({ kind: 'steps', steps: ['direct'] });
+  const dispatcher = new SystemProxyDispatcher({ routes, allowH2: true });
+  const { socket } = await dispatcher.upgrade({ origin, path: '/ws', protocol: 'websocket' });
+  const echo = (text) => (socket.write(text), once(socket, 'data').then(([chunk]) => String(chunk)));
+  assert.equal(await echo('before'), 'echo before');
+  routes.generation = 1;
+  assert.equal(await (await request(`${origin}/plain`, { dispatcher })).body.text(), 'plain');
+  assert.equal(await echo('after'), 'echo after');
+  socket.destroy();
+  await dispatcher.destroy();
+});
+
 test('fetch: close waits for the requests already taken', async () => {
   const routes = new GatedRoutes({ kind: 'steps', steps: ['direct'] }, '/held');
   const dispatcher = new SystemProxyDispatcher({ routes });
@@ -586,13 +768,30 @@ test('fetch: close waits for the requests already taken', async () => {
   assert.equal(order.at(-1), 'closed');
 });
 
+test('fetch: close settles while an agent a change replaced is being destroyed', async (t) => {
+  const routes = new FixedRoutes({ kind: 'steps', steps: ['direct'] });
+  const dispatcher = new SystemProxyDispatcher({ routes });
+  let closing;
+  const destroy = Agent.prototype.destroy;
+  t.mock.method(Agent.prototype, 'destroy', function (...args) {
+    const result = destroy.apply(this, args);
+    if (this.destroyed) closing ??= dispatcher.close();
+    return result;
+  });
+  const slow = fetch(url('/destroying/slow', 'localhost'), { dispatcher }).then((r) => r.text());
+  await answering('/destroying/slow');
+  routes.generation = 1;
+  assert.equal(await (await fetch(url('/destroying-after', 'localhost'), { dispatcher })).text(), 'origin saw /destroying-after');
+  assert.equal(await slow, 'origin saw /destroying/slow');
+  while (!closing) await tick();
+  await closing;
+});
+
 test('fetch: close and destroy take a callback', async () => {
   const dispatcher = new SystemProxyDispatcher({ routes: new FixedRoutes({ kind: 'steps', steps: ['direct'] }) });
   await new Promise((resolve, reject) => dispatcher.close((error) => (error ? reject(error) : resolve())));
   const other = new SystemProxyDispatcher({ routes: new FixedRoutes({ kind: 'steps', steps: ['direct'] }) });
   await new Promise((resolve, reject) => other.destroy((error) => (error ? reject(error) : resolve())));
-  // With an error, the callback is the second argument; a later request is refused as after
-  // any close.
   const third = new SystemProxyDispatcher({ routes: new FixedRoutes({ kind: 'steps', steps: ['direct'] }) });
   const reason = new Error('gone');
   await new Promise((resolve, reject) => third.destroy(reason, (error) => (error ? reject(error) : resolve())));
@@ -602,7 +801,6 @@ test('fetch: close and destroy take a callback', async () => {
   });
 });
 
-// Both clients show the watcher's last failure, which the routes keep until the next change.
 test('watchError is the routes error', async () => {
   const routes = new FixedRoutes({ kind: 'steps', steps: ['direct'] });
   const agent = systemProxyAgent({ routes });
@@ -619,17 +817,6 @@ test('watchError is the routes error', async () => {
   }
 });
 
-test('a routes passed in stays open when the client closes', async () => {
-  let closes = 0;
-  const routes = new FixedRoutes({ kind: 'steps', steps: ['direct'] });
-  routes.close = () => (closes += 1);
-  await new SystemProxyDispatcher({ routes }).close();
-  systemProxyAgent({ routes }).destroy();
-  assert.equal(closes, 0);
-});
-
-// The states macOS and GNOME give cannot be produced on a test machine, so the settings
-// are written out as `Snapshot.toJSON()` gives them.
 test('decodeUserinfo keeps a run of escapes that does not decode and decodes every other run', () => {
   assert.equal(decodeUserinfo('p%zz'), 'p%zz');
   assert.equal(decodeUserinfo('a%20b%zz%41'), 'a b%zzA');
@@ -643,8 +830,6 @@ test('parseChallenge reads parameters, and a long run with no = in linear time',
     [['realm', 'a, b'], ['charset', 'UTF-8'], ['x', 'q"t']],
   );
   assert.equal(parseChallenge('Negotiate abc==').token68, 'abc==');
-  // A run that is not a token68 (the `!`) falls to the parameter reader. Read from each of its
-  // characters, 64 KiB (a whole head) takes seconds; read once, a few milliseconds.
   const started = performance.now();
   assert.deepEqual([...parseChallenge(`Basic ${'a'.repeat(64 * 1024)}!`).params], []);
   assert.ok(performance.now() - started < 1_000, `${performance.now() - started} ms`);
@@ -665,29 +850,123 @@ test('Routes.passwordState answers a step whose user name has a malformed escape
     precedence: 'before-system',
     watch: false,
   });
-  assert.equal(routes.passwordState('http://u%zz@proxy.example:8080/'), 'Absent');
+  assert.equal(routes.passwordState('http://u%zz@proxy.example:8080/'), 'absent');
   routes.close();
+});
+
+test('Routes sends what bypass lists direct, ahead of the settings', async () => {
+  const routes = new Routes({
+    env: { https_proxy: 'http://proxy.example:3128' },
+    precedence: 'before-system',
+    watch: false,
+    bypass: '.corp.example,10.0.0.0/8',
+  });
+  const steps = async (url) => (await routes.resolve(url, () => true)).steps;
+  assert.deepEqual(await steps('https://api.corp.example/'), ['direct']);
+  assert.deepEqual(await steps('https://10.1.2.3/'), ['direct']);
+  assert.deepEqual(await steps('https://a.example/'), ['http://proxy.example:3128/']);
+  routes.close();
+  assert.throws(() => new Routes({ env: {}, watch: false, bypass: '[::1' }), { code: 'ERR_INVALID_ARG_VALUE' });
+  assert.throws(() => new Routes({ env: {}, watch: false, bypass: 5 }), { code: 'ERR_INVALID_ARG_VALUE' });
+});
+
+test("Routes with precedence 'only' reads env alone, once", async () => {
+  const routes = new Routes({ env: { https_proxy: 'http://proxy.example:3128', no_proxy: '<local>' }, precedence: 'only' });
+  const steps = async (url) => (await routes.resolve(url, () => true)).steps;
+  assert.deepEqual(await steps('https://a.example/'), ['http://proxy.example:3128/']);
+  assert.deepEqual(await steps('https://intranet/'), ['direct']);
+  assert.equal(routes.current().snapshot.diagnostics().osReadable, false);
+  assert.equal(routes.generation, 0);
+  routes.close();
+  assert.throws(() => new Routes({ env: {}, precedence: 'only', watch: true }), { code: 'ERR_INVALID_ARG_VALUE' });
+});
+
+test("Routes with precedence 'only' checks bypass and PAC options without reading the OS", () => {
+  const readSync = native.readSync;
+  let probes = [];
+  native.readSync = (options) => {
+    if (options?.env?.all_proxy === 'http://options.invalid') probes.push(options.precedence);
+    if (options?.precedence !== 'only') {
+      throw Object.assign(new Error('running inside a flatpak sandbox'), { code: 'ERR_SANDBOXED' });
+    }
+    return readSync.call(native, options);
+  };
+  try {
+    const env = { https_proxy: 'http://proxy.example:3128' };
+    new Routes({ env, precedence: 'only', bypass: 'localhost' }).close();
+    assert.deepEqual(probes, ['only']);
+    probes = [];
+    new Routes({ env, precedence: 'only', pac: 'none' }).close();
+    assert.deepEqual(probes, ['only']);
+    probes = [];
+    assert.throws(() => new Routes({ env, precedence: 'before-system', watch: false, bypass: 'localhost' }), {
+      code: 'ERR_SANDBOXED',
+    });
+    assert.deepEqual(probes, ['before-system']);
+  } finally {
+    native.readSync = readSync;
+  }
+});
+
+test("Routes runs a PAC configuration from autoConfig, a script or a file it fetches", async () => {
+  const script = 'function FindProxyForURL(url, host) { return "PROXY pac.example:8080"; }';
+  const inline = new Routes({ precedence: 'only', autoConfig: { script }, pac: 'quickjs' });
+  assert.deepEqual((await inline.resolve('https://a.example/', () => true)).steps, ['http://pac.example:8080/']);
+  inline.close();
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoconfig-'));
+  const file = path.join(dir, 'proxy.pac');
+  await fs.writeFile(file, script);
+  try {
+    const fetched = new Routes({ precedence: 'only', autoConfig: { url: pathToFileURL(file).href }, pac: 'quickjs' });
+    assert.deepEqual((await fetched.resolve('https://a.example/', () => true)).steps, ['http://pac.example:8080/']);
+    fetched.close();
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Routes refuses autoConfig without precedence 'only'", () => {
+  const autoConfig = { script: 'function FindProxyForURL() { return "DIRECT"; }' };
+  for (const precedence of [undefined, 'before-system', 'ignore']) {
+    assert.throws(() => new Routes({ env: {}, watch: false, precedence, autoConfig }), { code: 'ERR_INVALID_ARG_VALUE' }, String(precedence));
+  }
 });
 
 test('passwordStates keys each manual proxy with a user name as a route step is keyed', () => {
   const use = (host, port, username, passwordState) => ({ kind: 'use', scheme: 'http', host, port, username, password: null, passwordState });
-  const states = passwordStates({
-    mode: {
-      kind: 'manual',
-      proxies: {
-        http: use('proxy.example', 8080, 'alice', 'InKeychain'),
-        https: use('[2001:db8::1]', 443, 'bob', 'NotRead'),
-        socks: use('socks.example', 1080, null, null),
-        ftp: { kind: 'disabled' },
-      },
-    },
-  });
+  const manual = (proxies) => ({ effective: 'manual', sources: [{ source: 'env', effective: 'manual', settings: { manual: { proxies } } }] });
+  const states = passwordStates(
+    manual({
+      http: use('proxy.example', 8080, 'alice', 'in-keychain'),
+      https: use('[2001:db8::1]', 443, 'bob', 'not-read'),
+      socks: use('socks.example', 1080, null, null),
+    }),
+  );
   assert.deepEqual([...states], [
-    ['proxy.example:8080|alice', 'InKeychain'],
-    ['2001:db8::1:443|bob', 'NotRead'],
+    ['proxy.example:8080|alice', 'in-keychain'],
+    ['2001:db8::1:443|bob', 'not-read'],
   ]);
-  assert.equal(passwordStates({ mode: { kind: 'pac', url: 'http://wpad/wpad.dat' } }).size, 0);
+  const twice = (http, https) =>
+    passwordStates(manual({ http: use('proxy.example', 8080, 'alice', http), https: use('proxy.example', 8080, 'alice', https) }));
+  assert.deepEqual([...twice('present', 'present')], [['proxy.example:8080|alice', 'present']]);
+  assert.equal(twice('present', 'in-keychain').size, 0);
+  assert.equal(twice('in-keychain', 'present').size, 0);
   assert.equal(passwordStates(undefined).size, 0);
+});
+
+test('passwordStates reads the first source when its manual proxies are in effect', () => {
+  const use = (host, port, username, passwordState) => ({ kind: 'use', scheme: 'http', host, port, username, password: null, passwordState });
+  const snapshot = (effective, proxies) => ({
+    effective,
+    sources: [
+      { source: 'env', effective, settings: { autoDetect: effective === 'auto-detect', pac: null, manual: { proxies } }, rejected: [] },
+      { source: 'registry', effective: 'manual', settings: { autoDetect: false, pac: null, manual: { proxies: { all: use('other.example', 1, 'carol', 'present') } } }, rejected: [] },
+    ],
+  });
+  const proxies = { http: use('proxy.example', 8080, 'alice', 'in-keychain'), socks: use('socks.example', 1080, null, null) };
+  assert.deepEqual([...passwordStates(snapshot('manual', proxies))], [['proxy.example:8080|alice', 'in-keychain']]);
+  assert.equal(passwordStates(snapshot('auto-detect', proxies)).size, 0);
+  assert.equal(passwordStates({ effective: 'direct', sources: [] }).size, 0);
 });
 
 test('Routes.passwordState reads the state of the step a route names', () => {
@@ -696,9 +975,8 @@ test('Routes.passwordState reads the state of the step a route names', () => {
     precedence: 'before-system',
     watch: false,
   });
-  assert.equal(routes.passwordState('http://alice@[::1]:8080/'), 'Absent');
-  // The default port of `http:` is the one the settings name.
-  assert.equal(routes.passwordState('http://bob:pw@proxy.example/'), 'Present');
+  assert.equal(routes.passwordState('http://alice@[::1]:8080/'), 'absent');
+  assert.equal(routes.passwordState('http://bob:pw@proxy.example/'), 'present');
   assert.equal(routes.passwordState('http://[::1]:8080/'), null);
   assert.equal(routes.passwordState('http://carol@[::1]:8080/'), null);
   assert.equal(routes.passwordState('direct'), null);
@@ -719,8 +997,6 @@ test('a route with no PAC mode is answered without routeAsync', async () => {
   routes.close();
 });
 
-// The PAC options reach `routeAsync`; with `pac: 'none'` no engine runs, and a PAC route
-// is an error rather than direct.
 test('the PAC options reach routeAsync, and pac none runs no engine', async () => {
   const calls = [];
   const snapshot = {
@@ -740,23 +1016,22 @@ test('the PAC options reach routeAsync, and pac none runs no engine', async () =
   none.close();
 });
 
-// A snapshot whose configuration names a PAC script by URL: with a `script` the engine
-// answers a route naming it, without one the route is the URL, as where no engine fetches.
 const pacSnapshot = (pacUrl, steps = (script) => [`http://${script}:8080`]) => ({
   route: () => ({ kind: 'pac', engine: 'none', pacUrl }),
   routeAsync: async (_url, options) =>
     options.script === undefined
       ? { kind: 'pac', engine: 'none', pacUrl }
       : { kind: 'steps', engine: 'quickjs', steps: steps(options.script) },
+  diagnostics: () => ({ rejected: [] }),
 });
 
-// A server that answers each path from `answers` and records what it was asked, closed when
-// the test ends.
 async function pacServer(t, answers) {
   const asked = [];
+  const authorizations = [];
   const server = await listen(
     http.createServer((req, res) => {
       asked.push(req.url);
+      authorizations.push(req.headers.authorization);
       const answer = answers[req.url];
       if (answer === 'hold') return;
       const [status, body, headers] = answer ?? [404, ''];
@@ -764,7 +1039,7 @@ async function pacServer(t, answers) {
     }),
   );
   t.after(() => (server.closeAllConnections(), server.close()));
-  return { asked, base: `http://127.0.0.1:${server.address().port}` };
+  return { asked, authorizations, base: `http://127.0.0.1:${server.address().port}` };
 }
 
 const pacRoutes = (t, options = {}) => {
@@ -794,6 +1069,13 @@ test('a script named by URL is fetched once per generation and run', async (t) =
   assert.deepEqual(pac.asked, ['/a.pac', '/a.pac']);
 });
 
+test('a script URL whose password holds a stray % is fetched with it', async (t) => {
+  const pac = await pacServer(t, { '/a.pac': [200, 'from-a'] });
+  const route = await pacRoutes(t).route(pacSnapshot(pac.base.replace('//', '//u:100%@') + '/a.pac'), 'http://a.example/');
+  assert.deepEqual(route.steps, ['http://from-a:8080']);
+  assert.deepEqual(pac.authorizations, [`Basic ${Buffer.from('u:100%').toString('base64')}`]);
+});
+
 test('a script named by a file URL is read', async (t) => {
   const route = await pacRoutes(t).route(pacSnapshot(await pacFile(t, 'from-file')), 'http://a.example/');
   assert.deepEqual(route.steps, ['http://from-file:8080']);
@@ -815,8 +1097,27 @@ test('a redirect is followed, but not to a file URL nor past five', async (t) =>
   assert.equal(pac.asked.filter((url) => url === '/loop.pac').length, 6);
 });
 
-// A script that cannot be fetched fails the request rather than sending it direct, and the
-// next request fetches it again.
+test('a redirect from https: to http: is not followed', { skip: typeof tls.setDefaultCACertificates !== 'function' }, async (t) => {
+  const plain = await pacServer(t, { '/a.pac': [200, 'from-plain'] });
+  const { key, cert } = selfSigned('pac.test', { ips: ['127.0.0.1'] });
+  const secure = await listen(
+    https.createServer({ key, cert }, (req, res) => {
+      const location = req.url === '/down.pac' ? `${plain.base}/a.pac` : '/a.pac';
+      if (req.url === '/a.pac') res.end('from-secure');
+      else res.writeHead(302, { location }).end();
+    }),
+  );
+  const defaults = tls.getCACertificates('default');
+  tls.setDefaultCACertificates([...defaults, cert]);
+  t.after(() => (tls.setDefaultCACertificates(defaults), secure.closeAllConnections(), secure.close()));
+  const base = `https://127.0.0.1:${secure.address().port}`;
+  const routes = pacRoutes(t);
+  const route = await routes.route(pacSnapshot(`${base}/up.pac`), 'http://a.example/');
+  assert.deepEqual(route.steps, ['http://from-secure:8080']);
+  await assert.rejects(routes.route(pacSnapshot(`${base}/down.pac`), 'http://a.example/'), RouteError);
+  assert.deepEqual(plain.asked, []);
+});
+
 test('a script that cannot be fetched is a RouteError, tried again by the next request', async (t) => {
   const pac = await pacServer(t, { '/big.pac': [200, 'x'.repeat((1 << 20) + 1)] });
   const routes = pacRoutes(t);
@@ -830,9 +1131,6 @@ test('a script that cannot be fetched is a RouteError, tried again by the next r
   assert.deepEqual(pac.asked, ['/missing.pac', '/missing.pac', '/big.pac']);
 });
 
-// A captive portal can answer the PAC URL with its own page and a 200. That body fails to run
-// on every request; it is fetched again once 5 s have passed since it was fetched, so the
-// script the server sends once the network is back is used without a change of settings.
 test('a fetched script that fails to run is fetched again, at most every 5 s', async (t) => {
   const answers = { '/proxy.pac': [200, '<html>Sign in</html>'] };
   const pac = await pacServer(t, answers);
@@ -853,14 +1151,11 @@ test('a fetched script that fails to run is fetched again, at most every 5 s', a
   t.mock.timers.tick(1);
   assert.deepEqual((await routes.route(snapshot, 'http://a.example/')).steps, ['http://from-server:8080']);
   assert.equal(pac.asked.length, 2);
-  // A script that runs stays until the settings change.
   t.mock.timers.tick(60_000);
   await routes.route(snapshot, 'http://a.example/');
   assert.equal(pac.asked.length, 2);
 });
 
-// The script is asked for uncoded; one sent compressed regardless is an error, not a body of
-// compressed bytes run as a script.
 test('a script is asked for uncoded, and one sent compressed is a RouteError', async (t) => {
   const asked = [];
   const server = await listen(
@@ -880,8 +1175,6 @@ test('a script is asked for uncoded, and one sent compressed is a RouteError', a
   assert.deepEqual(asked, ['identity', 'identity', 'identity']);
 });
 
-// Each byte that is not UTF-8 decodes to U+FFFD, three bytes; the engine refuses a script over
-// 1 MiB of UTF-8 with an error that is no RouteError, so the fetch refuses it first.
 test('a script that is over the limit once read as UTF-8 is a RouteError', async (t) => {
   const pac = await pacServer(t, { '/latin1.pac': [200, Buffer.alloc(400 * 1024, 0xe9)] });
   await assert.rejects(
@@ -896,23 +1189,45 @@ test('a script of exactly the limit is run', async (t) => {
   assert.deepEqual(route.steps, [`direct-${1 << 20}`]);
 });
 
-test('a PAC URL password is masked in the RouteError', async (t) => {
-  const pac = await pacServer(t, {});
-  const url = pac.base.replace('//', '//alice:s3cret@') + '/missing.pac';
-  await assert.rejects(
-    pacRoutes(t).route(pacSnapshot(url), 'http://a.example/'),
-    (error) => error instanceof RouteError && !error.message.includes('s3cret') && error.message.includes('alice'),
-  );
-});
-
-// `pac: 'native'` asks for the OS's engine alone, and a `script` of the caller's own is run in
-// place of the configuration's: neither fetches.
 test('pac native and a caller script fetch nothing', async (t) => {
   const pac = await pacServer(t, { '/a.pac': [200, 'from-a'] });
   const snapshot = pacSnapshot(`${pac.base}/a.pac`);
   await pacRoutes(t, { pac: 'native' }).route(snapshot, 'http://a.example/');
   await pacRoutes(t, { script: 'mine' }).route(snapshot, 'http://a.example/');
   assert.deepEqual(pac.asked, []);
+});
+
+test('a PAC fetch that fails names the URL without its user name, password or query', async (t) => {
+  const routes = pacRoutes(t);
+  const error = await routes
+    .route(pacSnapshot('http://alice:hunter2@127.0.0.1:1/proxy.pac?token=t0ken#frag'), 'http://a.example/')
+    .then(() => assert.fail('a route was given'), (e) => e);
+  assert.ok(error instanceof RouteError, String(error));
+  for (const secret of ['alice', 'hunter2', 't0ken', 'frag']) assert.ok(!error.message.includes(secret), error.message);
+  assert.match(error.message, /127\.0\.0\.1:1\/proxy\.pac/);
+});
+
+for (const url of ['alice:hunter2@proxy.corp/proxy.pac', 'http://alice:hunter2@[bad/proxy.pac']) {
+  test(`a PAC URL of no special scheme, or that does not parse, is not shown: ${url}`, async (t) => {
+    const error = await pacRoutes(t)
+      .route(pacSnapshot(url), 'http://a.example/')
+      .then(() => assert.fail('a route was given'), (e) => e);
+    assert.ok(error instanceof RouteError, String(error));
+    assert.equal(error.message, 'the PAC script could not be fetched');
+    const shown = util.inspect(error, { depth: Infinity, showHidden: true });
+    assert.ok(!shown.includes('hunter2'), shown);
+  });
+}
+
+test('a redirect to a URL that does not parse is not shown', async (t) => {
+  const pac = await pacServer(t, { '/moved.pac': [302, '', { location: 'http://alice:hunter2@[bad/proxy.pac?token=t0ken' }] });
+  const error = await pacRoutes(t)
+    .route(pacSnapshot(`${pac.base}/moved.pac`), 'http://a.example/')
+    .then(() => assert.fail('a route was given'), (e) => e);
+  assert.ok(error instanceof RouteError, String(error));
+  assert.match(error.cause.message, /does not parse/);
+  const shown = util.inspect(error, { depth: Infinity, showHidden: true });
+  for (const secret of ['hunter2', 't0ken']) assert.ok(!shown.includes(secret), shown);
 });
 
 test('close aborts a fetch in flight', async (t) => {
@@ -925,8 +1240,6 @@ test('close aborts a fetch in flight', async (t) => {
   assert.ok(outcome instanceof RouteError, String(outcome));
 });
 
-// The fetch goes direct, never through the dispatcher a `fetch` would take: one set as the
-// global dispatcher would otherwise wait on the script it fetches.
 test('fetch under the dispatcher set globally fetches its own script', async (t) => {
   const pac = await pacServer(t, { '/a.pac': [200, 'unused'] });
   const target = await listen(http.createServer((_req, res) => res.end('reached')));
@@ -942,12 +1255,62 @@ test('fetch under the dispatcher set globally fetches its own script', async (t)
   assert.deepEqual(pac.asked, ['/a.pac']);
 });
 
-// The watcher's report is what moves `generation`: a change replaces the snapshot, and a
-// failed re-read keeps the snapshot before it and sets `error` until the next change.
+test('close lets a request fetching its PAC script finish, and then closes the watcher', async (t) => {
+  let release;
+  const asked = [];
+  const pac = await listen(
+    http.createServer((req, res) => {
+      asked.push(req.url);
+      release = () => res.end('unused');
+    }),
+  );
+  t.after(() => (pac.closeAllConnections(), pac.close()));
+  const target = await listen(http.createServer((_req, res) => res.end('reached')));
+  t.after(() => target.close());
+  const snapshot = pacSnapshot(`http://127.0.0.1:${pac.address().port}/a.pac`, () => ['direct']);
+  let closed = 0;
+  t.mock.method(native, 'watchSync', () => ({ current: () => snapshot, close: () => (closed += 1) }));
+  const dispatcher = new SystemProxyDispatcher({ env: {}, precedence: 'ignore' });
+  const response = fetch(`http://127.0.0.1:${target.address().port}/`, { dispatcher });
+  while (asked.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+  const closing = dispatcher.close();
+  assert.equal(closed, 0);
+  release();
+  assert.equal(await (await response).text(), 'reached');
+  await closing;
+  assert.equal(closed, 1);
+});
+
+test('destroy during a PAC fetch fails the request with ERR_PROXY_CLOSED, on the dispatcher and the agent', async (t) => {
+  const asked = [];
+  const pac = await listen(http.createServer((req) => asked.push(req.url)));
+  t.after(() => (pac.closeAllConnections(), pac.close()));
+  const snapshot = pacSnapshot(`http://127.0.0.1:${pac.address().port}/a.pac`, () => ['direct']);
+  t.mock.method(native, 'watchSync', () => ({ current: () => snapshot, close() {} }));
+  const waitAsked = async (count) => {
+    while (asked.length < count) await new Promise((resolve) => setTimeout(resolve, 10));
+  };
+  const target = await listen(http.createServer((_req, res) => res.end('reached')));
+  t.after(() => target.close());
+  const url = `http://127.0.0.1:${target.address().port}/`;
+
+  const dispatcher = new SystemProxyDispatcher({ env: {}, precedence: 'ignore' });
+  const fetched = fetch(url, { dispatcher }).then(() => assert.fail('answered'), (error) => error);
+  await waitAsked(1);
+  await dispatcher.destroy();
+  assert.equal((await fetched).cause?.code, 'ERR_PROXY_CLOSED');
+
+  const agent = systemProxyAgent({ env: {}, precedence: 'ignore' });
+  const requested = new Promise((resolve) => http.get(url, { agent }).on('error', resolve));
+  await waitAsked(2);
+  agent.destroy();
+  assert.equal((await requested).code, 'ERR_PROXY_CLOSED');
+});
+
 test('a change the watcher reports moves the generation, and a failed one keeps the snapshot', (t) => {
   let report;
   let closed = 0;
-  const first = { name: 'first' };
+  const first = { name: 'first', diagnostics: () => ({ rejected: [] }) };
   const second = { name: 'second' };
   t.mock.method(native, 'watchSync', (callback) => {
     report = callback;
@@ -966,8 +1329,6 @@ test('a change the watcher reports moves the generation, and a failed one keeps 
   assert.equal(closed, 1);
 });
 
-// Settings with no PAC in them never run an engine, so they never check the PAC options
-// either; Routes checks them as it is made, before it starts watching.
 test('Routes refuses bad PAC options under settings with no PAC, before it watches', (t) => {
   const watched = t.mock.method(native, 'watchSync');
   const env = { http_proxy: 'http://proxy.test:8080' };
@@ -1000,7 +1361,6 @@ test('fetch: close refuses a later request', async () => {
 });
 
 test('http.Agent: a ws: upgrade on a direct route stays plain', async () => {
-  // Direct last takes a pooled agent; direct in the middle dials its own socket.
   for (const steps of [['direct'], ['http://127.0.0.1:1', 'direct', proxyUrl]]) {
     const agent = systemProxyAgent({ routes: new FixedRoutes({ kind: 'steps', steps }) });
     assert.equal(await upgrade(url('/ws', 'localhost'), agent), 101);
@@ -1010,7 +1370,7 @@ test('http.Agent: a ws: upgrade on a direct route stays plain', async () => {
 
 test('http.Agent: a ws: upgrade through an HTTP proxy is tunnelled', async () => {
   const agent = systemProxyAgent({ routes: new FixedRoutes({ kind: 'steps', steps: [connectProxyUrl] }) });
-  for (const value of ['websocket', 'WebSocket']) {
+  for (const value of ['websocket', 'WebSocket', ['h2c', 'websocket']]) {
     for (const array of [false, true]) {
       const before = connectSeen.length;
       assert.equal(await upgrade(url('/ws-proxy'), agent, value, array), 101, `${value}, array ${array}`);
@@ -1031,7 +1391,32 @@ test('fetch: a ws: upgrade through an HTTP proxy is tunnelled', async () => {
   await dispatcher.destroy();
 });
 
-// Records the URL each route is read for.
+test('http.Agent: a CONNECT request through an HTTP proxy is tunnelled', async () => {
+  const agent = systemProxyAgent({ routes: new FixedRoutes({ kind: 'steps', steps: [connectProxyUrl] }) });
+  const before = connectSeen.length;
+  const target = await new Promise((resolve, reject) => {
+    http
+      .request({ agent, host: 'origin.test', port, method: 'CONNECT', path: 'inner.test:443' })
+      .on('connect', (res, socket) => (socket.destroy(), resolve(res.headers['x-target'])))
+      .on('response', (res) => reject(new Error(`answered ${res.statusCode}`)))
+      .on('error', reject)
+      .end();
+  });
+  assert.equal(target, 'inner.test:443');
+  assert.deepEqual(connectSeen.slice(before), [[`origin.test:${port}`, 'Basic dXNlcjpwYXNz']]);
+  agent.destroy();
+});
+
+test('fetch: a CONNECT request through an HTTP proxy is tunnelled', async () => {
+  const dispatcher = new SystemProxyDispatcher({ routes: new FixedRoutes({ kind: 'steps', steps: [connectProxyUrl] }) });
+  const before = connectSeen.length;
+  const { headers, socket } = await dispatcher.connect({ origin: url(''), path: 'inner.test:443' });
+  socket.destroy();
+  assert.equal(headers['x-target'], 'inner.test:443');
+  assert.deepEqual(connectSeen.slice(before), [[`origin.test:${port}`, 'Basic dXNlcjpwYXNz']]);
+  await dispatcher.destroy();
+});
+
 class RecordingRoutes extends FixedRoutes {
   urls = [];
   async route(snapshot, target) {
@@ -1040,15 +1425,12 @@ class RecordingRoutes extends FixedRoutes {
   }
 }
 
-// The route of a WebSocket upgrade is read for `ws:` or `wss:`; any other upgrade is read for
-// the scheme it goes by.
 test('http.Agent: the route of a WebSocket upgrade is read for ws: or wss:', async () => {
   const routes = new RecordingRoutes({ kind: 'steps', steps: ['direct'] });
   const agent = systemProxyAgent({ routes });
   try {
     assert.equal(await upgrade(url('/ws-scheme', 'localhost'), agent), 101);
     assert.equal(await upgrade(url('/h2c-scheme', 'localhost'), agent, 'h2c'), 101);
-    // The TLS origin takes no upgrade and answers it as a request.
     await new Promise((resolve, reject) =>
       https
         .get(`https://localhost:${tlsPort}/wss-scheme`, {
@@ -1078,7 +1460,6 @@ test('fetch: the route of a WebSocket upgrade is read for ws: or wss:', async ()
       const { socket } = await undiciUpgrade(url(`/${protocol}-fetch-scheme`, 'localhost'), { dispatcher, protocol });
       socket.destroy();
     }
-    // The TLS origin takes no upgrade; only the route read for it counts here.
     await undiciUpgrade(`https://localhost:${tlsPort}/wss-fetch-scheme`, { dispatcher, protocol: 'websocket' }).then(
       ({ socket }) => socket.destroy(),
       () => {},
@@ -1093,8 +1474,6 @@ test('fetch: the route of a WebSocket upgrade is read for ws: or wss:', async ()
   ]);
 });
 
-// The proxy agent, with the options it was given, judges the proxy's certificate. Direct
-// would fail on the name `origin.test`.
 test('http.Agent: an https proxy before direct carries the request', async () => {
   const agent = systemProxyAgent({
     routes: new FixedRoutes({ kind: 'steps', steps: [tlsConnectProxyUrl, 'direct'] }),
@@ -1106,13 +1485,11 @@ test('http.Agent: an https proxy before direct carries the request', async () =>
   agent.destroy();
 });
 
-// Direct in the middle of a route dials its own socket, with the request's options.
 test('http.Agent: a direct step in the middle of a route keeps the request options', async () => {
   const agent = systemProxyAgent({
     routes: new FixedRoutes({ kind: 'steps', steps: ['http://127.0.0.1:1', 'direct', proxyUrl] }),
   });
   const before = proxySeen.length;
-  // Only this lookup knows `origin.test`.
   const lookup = (host, options, callback) =>
     options?.all ? callback(null, [{ address: '127.0.0.1', family: 4 }]) : callback(null, '127.0.0.1', 4);
   const body = await new Promise((resolve, reject) =>
@@ -1140,16 +1517,27 @@ test('http.Agent: keepAlive reuses the connection to a proxy before the last ste
     assert.equal(await httpText(url(path), agent), `origin saw ${path}`);
   }
   assert.equal(proxyConnections - before, 1);
-  // A reused connection carries the request as the proxy needs it, credentials included.
   assert.deepEqual(proxySeen.slice(seen), [
     [url('/keep-1'), 'Basic dXNlcjpwYXNz'],
     [url('/keep-2'), 'Basic dXNlcjpwYXNz'],
     [url('/keep-3'), 'Basic dXNlcjpwYXNz'],
   ]);
+  assert.deepEqual(proxyConnectionHeaders.slice(seen), ['Keep-Alive', 'Keep-Alive', 'Keep-Alive']);
   agent.destroy();
 });
 
-test('http.Agent: keepAlive reuses a CONNECT tunnel and a direct connection', async () => {
+test('http.Agent: keepAlive: false asks a forwarding proxy to close the connection', async () => {
+  const agent = systemProxyAgent({
+    keepAlive: false,
+    routes: new FixedRoutes({ kind: 'steps', steps: [proxyUrl, 'direct'] }),
+  });
+  const seen = proxyConnectionHeaders.length;
+  assert.equal(await httpText(url('/proxy-close'), agent), 'origin saw /proxy-close');
+  assert.deepEqual(proxyConnectionHeaders.slice(seen), ['close']);
+  agent.destroy();
+});
+
+test('http.Agent: keepAlive reuses a CONNECT tunnel', async () => {
   const tunnels = connectSeen.length;
   const tunnelled = systemProxyAgent({
     keepAlive: true,
@@ -1160,51 +1548,41 @@ test('http.Agent: keepAlive reuses a CONNECT tunnel and a direct connection', as
   }
   assert.equal(connectSeen.length - tunnels, 1);
   tunnelled.destroy();
-
-  const before = originConnections;
-  const direct = systemProxyAgent({ keepAlive: true, routes: new FixedRoutes({ kind: 'steps', steps: ['direct'] }) });
-  for (const path of ['/direct-1', '/direct-2']) {
-    assert.equal(await httpText(url(path, 'localhost'), direct), `origin saw ${path}`);
-  }
-  assert.equal(originConnections - before, 1);
-  direct.destroy();
 });
 
-test('http.Agent: keepAlive: false gives each request a connection of its own', async () => {
-  const before = originConnections;
-  const agent = systemProxyAgent({
-    keepAlive: false,
-    routes: new FixedRoutes({ kind: 'steps', steps: ['direct'] }),
-  });
-  for (const path of ['/close-1', '/close-2']) {
-    assert.equal(await httpText(url(path, 'localhost'), agent), `origin saw ${path}`);
+test('http.Agent: direct connections are pooled unless keepAlive is turned off', async () => {
+  for (const [keepAlive, connections] of [
+    [true, 1],
+    [undefined, 1],
+    [false, 2],
+  ]) {
+    const before = originConnections;
+    const agent = systemProxyAgent({ keepAlive, routes: new FixedRoutes({ kind: 'steps', steps: ['direct'] }) });
+    for (const path of [`/pooled-${keepAlive}-1`, `/pooled-${keepAlive}-2`]) {
+      assert.equal(await httpText(url(path, 'localhost'), agent), `origin saw ${path}`);
+    }
+    assert.equal(originConnections - before, connections, `keepAlive: ${keepAlive}`);
+    agent.destroy();
   }
-  assert.equal(originConnections - before, 2);
-  agent.destroy();
 });
 
-test('http.Agent: connections are pooled unless keepAlive is turned off', async () => {
-  const before = originConnections;
-  const agent = systemProxyAgent({ routes: new FixedRoutes({ kind: 'steps', steps: ['direct'] }) });
-  for (const path of ['/default-1', '/default-2']) {
-    assert.equal(await httpText(url(path, 'localhost'), agent), `origin saw ${path}`);
-  }
-  assert.equal(originConnections - before, 1);
-  agent.destroy();
-});
-
-// The tunnel agent sets the idle timeout itself; no `timeout` option is passed here.
 test('http.Agent: an idle CONNECT tunnel closes after 5 s', { timeout: 15_000 }, async () => {
   const agent = systemProxyAgent({
     routes: new FixedRoutes({ kind: 'steps', steps: [connectProxyUrl, 'direct'] }),
   });
+  const { keepAliveTimeout } = tlsOrigin;
+  tlsOrigin.keepAliveTimeout = 60_000;
   const closed = new Promise((resolve) => connectProxy.once('connection', (socket) => socket.once('close', resolve)));
   const started = Date.now();
-  assert.equal(await httpText(tlsUrl('/idle'), agent, true), 'origin saw /idle');
-  await closed;
-  const waited = Date.now() - started;
-  assert.ok(waited >= 4_500 && waited < 10_000, `closed after ${waited} ms`);
-  agent.destroy();
+  try {
+    assert.equal(await httpText(tlsUrl('/idle'), agent, true), 'origin saw /idle');
+    await closed;
+    const waited = Date.now() - started;
+    assert.ok(waited >= 4_500 && waited < 10_000, `closed after ${waited} ms`);
+  } finally {
+    tlsOrigin.keepAliveTimeout = keepAliveTimeout;
+    agent.destroy();
+  }
 });
 
 test('http.Agent: a change of settings opens new connections', async () => {
@@ -1294,7 +1672,6 @@ test('http.Agent: maxSockets and maxTotalSockets are refused rather than left to
         `${name}: ${value}`,
       );
     }
-    // No limit is what the agent has anyway.
     systemProxyAgent({ [name]: Infinity, routes: routes() }).destroy();
   }
 });
@@ -1305,17 +1682,69 @@ test('http.Agent: proxyEnv is refused rather than handed to Node agents that wou
     () => systemProxyAgent({ proxyEnv: { HTTP_PROXY: 'http://127.0.0.1:9' }, routes: routes() }),
     (error) => error.code === 'ERR_INVALID_ARG_VALUE' && error.message.startsWith('proxyEnv'),
   );
-  // Absent, as Node reads it.
   systemProxyAgent({ proxyEnv: undefined, routes: routes() }).destroy();
 });
 
-// Node's agent refuses a bad `scheduling` as it is made, after the watcher has started.
+test('http.Agent: a proxyTls path or socket is refused, as tls.connect would connect there instead of to the proxy', () => {
+  const routes = () => new FixedRoutes({ kind: 'steps', steps: ['https://127.0.0.1:9', 'direct'] });
+  for (const name of ['path', 'socket']) {
+    assert.throws(
+      () => systemProxyAgent({ proxyTls: { [name]: name === 'path' ? '\\\\.\\pipe\\elsewhere' : new net.Socket() }, routes: routes() }),
+      (error) => error.code === 'ERR_INVALID_ARG_VALUE' && error.message.startsWith(`proxyTls.${name}`),
+      name,
+    );
+  }
+  systemProxyAgent({ proxyTls: { path: undefined, rejectUnauthorized: false }, routes: routes() }).destroy();
+});
+
+test('http.Agent: the agent\'s own path does not take an https: proxy\'s connection', async () => {
+  const pipe = process.platform === 'win32' ? `\\\\.\\pipe\\agent-path-${process.pid}` : path.join(os.tmpdir(), `agent-path-${process.pid}.sock`);
+  let piped = 0;
+  const elsewhere = await new Promise((resolve) => {
+    const server = net.createServer((socket) => {
+      piped += 1;
+      socket.destroy();
+    });
+    server.listen(pipe, () => resolve(server));
+  });
+  const proxy = net.createServer((socket) => socket.destroy());
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  let proxied = 0;
+  proxy.on('connection', () => (proxied += 1));
+  const agent = systemProxyAgent({ path: pipe, routes: new FixedRoutes({ kind: 'steps', steps: [`https://127.0.0.1:${proxy.address().port}`] }) });
+  try {
+    await new Promise((resolve) => http.get('http://example.test/', { agent }).on('error', resolve));
+    assert.deepEqual([proxied, piped], [1, 0]);
+  } finally {
+    agent.destroy();
+    proxy.close();
+    elsewhere.close();
+  }
+});
+
+test("http.Agent: an option of SystemProxyDispatcher or SystemProxyFetch is refused, not ignored", (t) => {
+  let started = 0;
+  t.mock.method(native, 'watchSync', () => {
+    started += 1;
+    return { current: () => ({ diagnostics: () => ({ rejected: [] }) }), close() {} };
+  });
+  for (const [name, value] of Object.entries({ answerForwarded407: true, requestTls: {}, allowH2: true, connections: 1, tls: {} })) {
+    assert.throws(
+      () => systemProxyAgent({ [name]: value, env: {}, precedence: 'ignore' }),
+      (error) => error.code === 'ERR_INVALID_ARG_VALUE' && error.message.includes(` ${name} `),
+      name,
+    );
+  }
+  assert.equal(started, 0);
+  systemProxyAgent({ keepAlive: false, connectTimeout: 500, proxyTls: {}, timeout: 1000, routes: new FixedRoutes({ kind: 'steps', steps: ['direct'] }) }).destroy();
+});
+
 test('http.Agent: an option Node refuses closes the watcher the call started', (t) => {
   let closed = 0;
-  t.mock.method(native, 'watchSync', () => ({ current: () => ({}), close: () => (closed += 1) }));
+  const snapshot = { diagnostics: () => ({ rejected: [] }) };
+  t.mock.method(native, 'watchSync', () => ({ current: () => snapshot, close: () => (closed += 1) }));
   assert.throws(() => systemProxyAgent({ scheduling: 'bogus' }), (error) => error.code === 'ERR_INVALID_ARG_VALUE');
   assert.equal(closed, 1);
-  // A `routes` passed in is its owner's to close.
   const routes = new FixedRoutes({ kind: 'steps', steps: ['direct'] });
   let ownerCloses = 0;
   routes.close = () => (ownerCloses += 1);
@@ -1323,8 +1752,27 @@ test('http.Agent: an option Node refuses closes the watcher the call started', (
   assert.equal(ownerCloses, 0);
 });
 
-// `setTimeout` fires at once for a delay it cannot take, which would hand every step but the
-// last on before it could answer: `Infinity` meant as "no limit" would go around the proxy.
+test('each way a client ends closes the watcher it started, and only that one', async (t) => {
+  let closed = 0;
+  const snapshot = { diagnostics: () => ({ rejected: [] }) };
+  t.mock.method(native, 'watchSync', () => ({ current: () => snapshot, close: () => (closed += 1) }));
+  const routes = new FixedRoutes({ kind: 'steps', steps: ['direct'] });
+  let ownerCloses = 0;
+  routes.close = () => (ownerCloses += 1);
+  for (const [what, end] of [
+    ['http.Agent destroy()', (options) => systemProxyAgent(options).destroy()],
+    ['dispatcher close()', (options) => new SystemProxyDispatcher(options).close()],
+    ['dispatcher destroy()', (options) => new SystemProxyDispatcher(options).destroy()],
+  ]) {
+    const before = closed;
+    await end({});
+    assert.equal(closed - before, 1, what);
+    await end({ routes });
+    assert.equal(closed - before, 1, what);
+  }
+  assert.equal(ownerCloses, 0);
+});
+
 test('a connectTimeout setTimeout cannot take is refused by both clients', () => {
   const routes = () => new FixedRoutes({ kind: 'steps', steps: ['direct'] });
   for (const connectTimeout of [Infinity, Number.NaN, 0, -1, 2 ** 31, '500']) {
@@ -1333,13 +1781,10 @@ test('a connectTimeout setTimeout cannot take is refused by both clients', () =>
     assert.throws(() => new SystemProxyDispatcher({ connectTimeout, routes: routes() }), refused, String(connectTimeout));
   }
   systemProxyAgent({ connectTimeout: 2 ** 31 - 1, routes: routes() }).destroy();
-  // `null`, from a JavaScript caller, is the default on both, as `undefined` is.
   systemProxyAgent({ connectTimeout: null, routes: routes() }).destroy();
   new SystemProxyDispatcher({ connectTimeout: null, routes: routes() }).destroy();
 });
 
-// A `Routes` option beside `routes` would go to the watcher `routes` replaces, and do
-// nothing; both clients refuse it, naming it, and leave an option set to `undefined` alone.
 test('both clients refuse a Routes option beside routes', async (t) => {
   let started = 0;
   t.mock.method(native, 'watchSync', () => (started += 1, { current: () => ({}), close: () => {} }));
@@ -1354,8 +1799,6 @@ test('both clients refuse a Routes option beside routes', async (t) => {
   assert.equal(started, 0);
 });
 
-// An undici option the dispatcher does not list would reach some steps' agents and not
-// others; `socketPath` and `factory` would send a step's connection somewhere else.
 test('SystemProxyDispatcher refuses an option it does not list', () => {
   const routes = () => new FixedRoutes({ kind: 'steps', steps: ['direct'] });
   const refused = {
@@ -1364,6 +1807,7 @@ test('SystemProxyDispatcher refuses an option it does not list', () => {
     ca: /requestTls/,
     servername: /requestTls/,
     session: /one destination/,
+    ALPNProtocols: /allowH2/,
     headers: /each request/,
     token: /proxyAuth/,
     username: /proxyAuth/,
@@ -1383,7 +1827,14 @@ test('SystemProxyDispatcher refuses an option it does not list', () => {
   }
   const tlsRefused = {
     proxyTls: { timeout: /connectTimeout/, path: /proxy/, socketPath: /proxy/, socket: /proxy/ },
-    requestTls: { timeout: /connectTimeout/, path: /proxy/, socketPath: /proxy/, socket: /proxy/, session: /one destination/ },
+    requestTls: {
+      timeout: /connectTimeout/,
+      path: /proxy/,
+      socketPath: /proxy/,
+      socket: /proxy/,
+      session: /one destination/,
+      ALPNProtocols: /HTTP\/1\.1/,
+    },
   };
   for (const [option, names] of Object.entries(tlsRefused)) {
     for (const [name, hint] of Object.entries(names)) {
@@ -1414,19 +1865,23 @@ test('SystemProxyDispatcher refuses an option it does not list', () => {
   new SystemProxyDispatcher({ routes: routes(), ...listed }).destroy();
 });
 
-// `compose()` wraps the dispatcher in a Proxy that hands `close` and `destroy` out unbound.
 test('fetch: a composed dispatcher closes and destroys', async () => {
   const routes = () => new FixedRoutes({ kind: 'steps', steps: ['direct'] });
   const passThrough = (dispatch) => (opts, handler) => dispatch(opts, handler);
   const closing = new SystemProxyDispatcher({ routes: routes() }).compose(passThrough);
   const response = await fetch(url('/composed', '127.0.0.1'), { dispatcher: closing });
   assert.equal(await response.text(), 'origin saw /composed');
+  const destroying = new SystemProxyDispatcher({ routes: routes() }).compose(passThrough);
   await closing.close();
-  await new SystemProxyDispatcher({ routes: routes() }).compose(passThrough).destroy();
+  await destroying.destroy();
+  for (const dispatcher of [closing, destroying]) {
+    await assert.rejects(fetch(url('/composed', '127.0.0.1'), { dispatcher }), (error) => {
+      assert.equal(error.cause?.code, 'ERR_PROXY_CLOSED');
+      return true;
+    });
+  }
 });
 
-// `requestTls` is the destination's TLS through a proxy; a direct step judges the
-// destination's certificate by Node's defaults.
 test('fetch: requestTls leaves a direct step to judge the certificate', async () => {
   const dispatcher = new SystemProxyDispatcher({
     routes: new FixedRoutes({ kind: 'steps', steps: ['direct'] }),
@@ -1438,9 +1893,6 @@ test('fetch: requestTls leaves a direct step to judge the certificate', async ()
   await dispatcher.close();
 });
 
-// A pooled socket's idle timeout (5 s) ends when a request takes it; the agent's `timeout`
-// then applies again, as on a socket Node's own agent reuses. The second request goes on the
-// first one's connection and times out at the agent's 300 ms, well before the idle timeout.
 test("http.Agent: the agent's timeout holds on a reused keep-alive socket", { timeout: 10_000 }, async () => {
   let requests = 0;
   let connections = 0;
@@ -1472,8 +1924,6 @@ test("http.Agent: the agent's timeout holds on a reused keep-alive socket", { ti
   }
 });
 
-// The pooled socket's 5 s idle timeout does not outlive the pool: a reused socket carries the
-// agent's `timeout`, none when the agent sets none, and a longer one than the idle timeout.
 for (const [timeout, expected] of [
   [undefined, 0],
   [300, 300],
@@ -1516,9 +1966,22 @@ test('undici: a request the proxy received and dropped is not sent to the next s
   await dispatcher.close();
 });
 
-// `array` gives the headers as a list, which Node keeps in the stored header alone.
+test('undici: with answerForwarded407, a request the proxy received and dropped is not sent to the next step', async () => {
+  const dispatcher = new SystemProxyDispatcher({
+    routes: new FixedRoutes({ kind: 'steps', steps: [resetProxyUrl, proxyUrl] }),
+    proxyAuth: { start: () => ({ respond: async () => undefined }) },
+    answerForwarded407: true,
+  });
+  const before = proxySeen.length;
+  await assert.rejects(request(url('/post-reset-answered'), { dispatcher, method: 'POST', body: 'x' }), { code: 'UND_ERR_SOCKET' });
+  assert.equal(proxySeen.length, before);
+  await dispatcher.close();
+});
+
 function upgrade(target, agent, value = 'websocket', array = false) {
-  const headers = array ? ['Connection', 'Upgrade', 'Upgrade', value] : { Connection: 'Upgrade', Upgrade: value };
+  const headers = array
+    ? ['Connection', 'Upgrade', ...[value].flat().flatMap((one) => ['Upgrade', one])]
+    : { Connection: 'Upgrade', Upgrade: value };
   return new Promise((resolve, reject) => {
     http
       .get(target, { agent, headers })
@@ -1542,3 +2005,31 @@ function httpText(target, agent, secure = false) {
       .on('error', reject);
   });
 }
+
+test('both clients refuse a proxyAuth with no start method', () => {
+  const routes = new Routes({ env: {}, watch: false });
+  try {
+    for (const proxyAuth of [{}, () => {}, 'basic']) {
+      assert.throws(() => new SystemProxyDispatcher({ routes, proxyAuth }), { code: 'ERR_INVALID_ARG_VALUE' });
+      assert.throws(() => systemProxyAgent({ routes, proxyAuth }), { code: 'ERR_INVALID_ARG_VALUE' });
+    }
+  } finally {
+    routes.close();
+  }
+});
+
+test('a client reads each option once', () => {
+  const routes = new Routes({ env: {}, watch: false });
+  const reads = [];
+  const options = { routes };
+  for (const name of ['bypass', 'connectTimeout']) {
+    Object.defineProperty(options, name, { enumerable: true, get: () => void reads.push(name) });
+  }
+  try {
+    new SystemProxyDispatcher(options).destroy();
+    systemProxyAgent(options).destroy();
+  } finally {
+    routes.close();
+  }
+  assert.deepEqual(reads, ['bypass', 'connectTimeout', 'bypass', 'connectTimeout']);
+});

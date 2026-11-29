@@ -1,6 +1,3 @@
-// Negotiate (Kerberos, or NTLM inside SPNEGO) tokens for a proxy, through the optional
-// `kerberos` package.
-
 /** The part of the `kerberos` package used here. It is an optional peer dependency with
  * no type declarations of its own; `negotiateAuth` also takes it passed in. */
 export interface KerberosModule {
@@ -16,8 +13,6 @@ export interface KerberosClient {
   contextComplete?: boolean;
 }
 
-// A specifier the type checker does not resolve, so that a missing `kerberos` is a run-time
-// error rather than a build error.
 const KERBEROS: string = 'kerberos';
 
 /** What a Negotiate token carries: SPNEGO, which Windows can fill with NTLM where Kerberos
@@ -40,8 +35,8 @@ export async function negotiateClient(
     try {
       const loaded = await import(KERBEROS);
       kerberos = (loaded.default ?? loaded) as KerberosModule;
-    } catch {
-      throw new Error(`Negotiate as ${spn} needs the kerberos package (npm install kerberos)`);
+    } catch (cause) {
+      throw new Error(`Negotiate as ${spn} needs the kerberos package (npm install kerberos)`, { cause });
     }
   }
   const mechOID = mechanism === 'kerberos' ? kerberos.GSS_MECH_OID_KRB5 : kerberos.GSS_MECH_OID_SPNEGO;
@@ -52,7 +47,6 @@ export async function negotiateClient(
   }
 }
 
-/** `client`'s next token for the proxy's `token`, as a `Proxy-Authorization` value. */
 export async function negotiateStep(spn: string, client: KerberosClient, token: string): Promise<string> {
   try {
     return `Negotiate ${await client.step(token)}`;
@@ -62,4 +56,4 @@ export async function negotiateStep(spn: string, client: KerberosClient, token: 
 }
 
 const negotiateError = (spn: string, error: unknown) =>
-  new Error(`Negotiate as ${spn} failed: ${(error as Error).message}`, { cause: error });
+  new Error(`Negotiate as ${spn} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });

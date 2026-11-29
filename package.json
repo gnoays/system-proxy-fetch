@@ -1,11 +1,15 @@
 {
   "name": "system-proxy-fetch",
-  "version": "0.1.0",
-  "description": "fetch (undici) and http.Agent that send each request where the operating system's proxy settings would, PAC included",
+  "version": "0.2.0",
+  "description": "fetch and http.Agent that go through the operating system's proxy settings with no configuration: Windows, macOS, GNOME and KDE settings and PAC scripts, layered with *_proxy. For Node and Bun.",
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/gnoays/system-proxy-fetch.git"
+  },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/gnoays"
   },
   "keywords": [
     "proxy",
@@ -15,7 +19,9 @@
     "http-agent",
     "system-proxy",
     "corporate-proxy",
-    "no_proxy"
+    "no_proxy",
+    "socks",
+    "bun"
   ],
   "type": "module",
   "exports": {
@@ -27,9 +33,14 @@
       "types": "./dist/agent.d.mts",
       "default": "./dist/agent.mjs"
     },
-    "./core": {
-      "types": "./dist/core.d.mts",
-      "default": "./dist/core.mjs"
+    "./bun": {
+      "types": "./dist/bun.d.mts",
+      "default": "./dist/bun.mjs"
+    },
+    "./fetch": {
+      "types": "./dist/fetch.d.mts",
+      "bun": "./dist/fetch-bun.mjs",
+      "default": "./dist/fetch.mjs"
     }
   },
   "files": [
@@ -49,6 +60,13 @@
     "dist/tunnel.d.mts",
     "dist/pacfetch.mjs",
     "dist/pacfetch.d.mts",
+    "dist/bun.mjs",
+    "dist/bun.d.mts",
+    "dist/portable.mjs",
+    "dist/portable.d.mts",
+    "dist/fetch.mjs",
+    "dist/fetch.d.mts",
+    "dist/fetch-bun.mjs",
     "LICENSE-MIT",
     "LICENSE-APACHE"
   ],
@@ -62,7 +80,7 @@
   },
   "dependencies": {
     "agent-base": "9.0.0",
-    "proxy-watch": "^0.2.1",
+    "proxy-watch": "^0.3.0",
     "socks-proxy-agent": "10.1.0",
     "undici": "^8.11.2"
   },
