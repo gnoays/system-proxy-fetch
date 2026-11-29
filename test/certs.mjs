@@ -10,9 +10,14 @@ function der(tag, body) {
   return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
 }
 
-// A subjectAltName extension naming the IPv4 addresses `ips`.
+function ipv6Bytes(ip) {
+  const [head, tail] = ip.split('::').map((half) => (half ? half.split(':') : []));
+  const groups = tail === undefined ? head : [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail];
+  return Buffer.concat(groups.map((group) => Buffer.from(group.padStart(4, '0'), 'hex')));
+}
+
 function ipAltNames(ips) {
-  const names = ips.map((ip) => der(0x87, Buffer.from(ip.split('.').map(Number))));
+  const names = ips.map((ip) => der(0x87, ip.includes(':') ? ipv6Bytes(ip) : Buffer.from(ip.split('.').map(Number))));
   const extension = der(
     0x30,
     Buffer.concat([der(0x06, Buffer.from([0x55, 0x1d, 0x11])), der(0x04, der(0x30, Buffer.concat(names)))]),
@@ -20,9 +25,6 @@ function ipAltNames(ips) {
   return der(0xa3, der(0x30, extension));
 }
 
-// A self-signed certificate for `cn`, valid for a day, that no default trust store accepts.
-// `ips` puts IPv4 addresses in its subjectAltName, the only names an IP destination is
-// checked against.
 export function selfSigned(cn, { ips } = {}) {
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const spki = publicKey.export({ type: 'spki', format: 'der' });
@@ -40,7 +42,6 @@ export function selfSigned(cn, { ips } = {}) {
   const tbs = der(
     0x30,
     Buffer.concat([
-      // An extension needs a version 3 certificate.
       ...(ips ? [der(0xa0, der(0x02, Buffer.from([0x02])))] : []),
       der(0x02, Buffer.from([0x01])),
       algo,
