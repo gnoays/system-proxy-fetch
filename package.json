@@ -1,6 +1,6 @@
 {
   "name": "system-proxy-fetch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "fetch and http.Agent that go through the operating system's proxy settings with no configuration: Windows, macOS, GNOME and KDE settings and PAC scripts, layered with *_proxy. For Node and Bun.",
   "license": "MIT OR Apache-2.0",
   "repository": {
