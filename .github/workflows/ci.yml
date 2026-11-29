@@ -1,16 +1,17 @@
 name: CI
 
-# Builds `dist/` with `tsc` and runs the tests against the `proxy-watch` that npm serves,
-# on the three operating systems the package reads settings on. Runs on pushes to `main`
-# and on pull requests into it, skipping every job while a pull request is a draft;
-# dispatch runs it on any other branch.
+# Builds `dist/` with `tsc` and runs the tests against the `proxy-watch` that npm serves.
+# The tests run under Node on Linux, Windows and macOS, the systems the package reads
+# settings on. The `system-proxy-fetch/bun` and `system-proxy-fetch/fetch` entries also run
+# under Bun. Runs on pushes to `main` and on pull requests into it. Every job is skipped
+# while a pull request is a draft. Dispatch runs it on any other branch.
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-    # The skip is in the job's `if` and not here, because a workflow that never starts
+    # The skip is in the job's `if` and not here, because a workflow that does not start
     # leaves a required check pending.
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
@@ -39,8 +40,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The package's floor is undici 8's, Node 22.19: the tests run on that release itself
-      # and on the current LTS.
+      # The package needs Node 22.19, the minimum for undici 8. The tests run on that
+      # release and on the current LTS.
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: ${{ matrix.node }}
@@ -62,19 +63,21 @@ jobs:
               process.exit(1);
             }' "$RUNNER_TEMP/pack.json"
 
-      # A Windows runner belongs to no domain, so SSPI's Negotiate falls back to NTLM there;
-      # `mechanism: 'kerberos'` must send none. `kerberos` is an optional peer, installed
-      # for this step only. npm 11 leaves an optional peer out under `--no-save` alone and
-      # answers "up to date"; `--save-dev` beside it installs it without writing either file.
+      # A Windows runner is not in a domain, so SSPI's Negotiate falls back to NTLM there.
+      # `mechanism: 'kerberos'` must not send NTLM. `kerberos` is an optional peer and is
+      # installed for this step only. With `--no-save` alone, npm 11 skips an optional peer
+      # and reports "up to date". `--save-dev` beside it installs the package without
+      # writing `package.json` or the lockfile.
       - name: SSPI Negotiate without NTLM
         if: runner.os == 'Windows'
         run: |
           npm install --no-save --save-dev --no-audit --no-fund kerberos@7.0.0
           SYSTEM_PROXY_FETCH_SSPI=1 node --test --test-timeout=60000 test/sspi.test.mjs
 
-      # Negotiate against a throwaway MIT realm. The KDC is MIT on both; the client is the
-      # GSSAPI `kerberos` links: MIT on Linux, the system's own on macOS, which is what this
-      # step is for there. Homebrew's krb5 is keg-only, hence KRB5_PREFIX.
+      # Negotiate against a throwaway MIT realm. The KDC is MIT Kerberos on Linux and on
+      # macOS. The client is the GSSAPI library that `kerberos` links: MIT on Linux, and the
+      # system's own on macOS, which this step checks. Homebrew installs krb5 outside the
+      # default search paths ("keg-only"), so the step sets KRB5_PREFIX.
       - name: Kerberos against a local KDC
         if: runner.os != 'Windows'
         run: |
@@ -92,3 +95,36 @@ jobs:
           . "$RUNNER_TEMP/kdc/env"
           set +a
           node --test --test-timeout=60000 test/kerberos.e2e.mjs
+
+  # `system-proxy-fetch/bun` under Bun: the oldest release it supports (1.4.3, which it needs
+  # for `Bun.FetchSession`) and the current release. Node builds `dist/` as the package ships
+  # it, and Bun runs the tests.
+  bun:
+    name: test (${{ matrix.os }}, Bun ${{ matrix.bun }})
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        bun: ['1.4.3', 'latest']
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: lts/*
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ matrix.bun }}
+
+      - name: Test on Bun
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          bun test --timeout 30000 test/bun.test.mjs test/fetch.test.mjs
